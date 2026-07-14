@@ -1,0 +1,294 @@
+#!/usr/bin/python3
+"""ocr-textview — open a screenshot/image and select its text like real text.
+
+Drag over the words you want (like selecting text in a document); the
+selection is copied to the clipboard automatically on mouse release.
+
+Shortcuts:  Ctrl+A select all · Ctrl+C copy again · Esc clear · Ctrl+Q quit
+Env:        OCR_TEXTVIEW_LANGS=eng+hin  (tesseract languages, default eng)
+"""
+
+import csv
+import io
+import os
+import subprocess
+import sys
+
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, Gdk, GdkPixbuf, GLib  # noqa: E402
+
+HIT_RADIUS = 40  # image px: clicks farther than this from any word clear the selection
+
+
+def ocr_words(path):
+    """Run tesseract and return words in reading order:
+    [{'text', 'x', 'y', 'w', 'h', 'line': (block, par, line)}, ...]"""
+    langs = os.environ.get("OCR_TEXTVIEW_LANGS", "eng")
+    out = subprocess.run(
+        ["tesseract", path, "stdout", "-l", langs, "tsv"],
+        capture_output=True, text=True,
+    ).stdout
+    words = []
+    reader = csv.DictReader(io.StringIO(out), delimiter="\t", quoting=csv.QUOTE_NONE)
+    for row in reader:
+        try:
+            if row.get("level") != "5":
+                continue
+            text = (row.get("text") or "").strip()
+            if not text:
+                continue
+            words.append({
+                "text": text,
+                "x": int(row["left"]), "y": int(row["top"]),
+                "w": int(row["width"]), "h": int(row["height"]),
+                "line": (int(row["block_num"]), int(row["par_num"]), int(row["line_num"])),
+            })
+        except (KeyError, ValueError, TypeError):
+            continue
+    return words
+
+
+def selection_text(words, i, j):
+    """Join words[i..j] with spaces within a line and newlines between lines."""
+    i, j = min(i, j), max(i, j)
+    parts, prev_line = [], None
+    for w in words[i:j + 1]:
+        if prev_line is None:
+            parts.append(w["text"])
+        elif w["line"] == prev_line:
+            parts.append(" " + w["text"])
+        else:
+            parts.append("\n" + w["text"])
+        prev_line = w["line"]
+    return "".join(parts)
+
+
+def copy_to_clipboard(text):
+    try:
+        subprocess.run(["wl-copy"], input=text.encode(), check=True)
+        return True
+    except (OSError, subprocess.CalledProcessError):
+        clip = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+        clip.set_text(text, -1)
+        clip.store()
+        return True
+
+
+class Viewer(Gtk.Window):
+    def __init__(self, path, words, pixbuf):
+        super().__init__()
+        self.words = words
+        self.pixbuf = pixbuf
+        self.anchor = None      # word index where drag started
+        self.cursor_idx = None  # word index under current drag position
+        self.dragging = False
+
+        header = Gtk.HeaderBar(show_close_button=True)
+        header.props.title = os.path.basename(path)
+        header.props.subtitle = (
+            f"{len(words)} words found — drag over text to copy it"
+            if words else "No text found in this image"
+        )
+        copy_all = Gtk.Button(label="Copy All")
+        copy_all.connect("clicked", self.on_copy_all)
+        header.pack_end(copy_all)
+        self.set_titlebar(header)
+        self.header = header
+
+        self.area = Gtk.DrawingArea()
+        self.area.add_events(
+            Gdk.EventMask.BUTTON_PRESS_MASK
+            | Gdk.EventMask.BUTTON_RELEASE_MASK
+            | Gdk.EventMask.POINTER_MOTION_MASK
+        )
+        self.area.connect("draw", self.on_draw)
+        self.area.connect("button-press-event", self.on_press)
+        self.area.connect("button-release-event", self.on_release)
+        self.area.connect("motion-notify-event", self.on_motion)
+        self.add(self.area)
+
+        self.connect("key-press-event", self.on_key)
+        self.connect("destroy", Gtk.main_quit)
+
+        sw = min(pixbuf.get_width() + 40, 1400)
+        sh = min(pixbuf.get_height() + 40, 900)
+        self.set_default_size(max(sw, 500), max(sh, 300))
+
+    # ---- coordinate mapping -------------------------------------------------
+    def transform(self):
+        """Return (scale, offset_x, offset_y) fitting the image in the widget."""
+        aw = self.area.get_allocated_width()
+        ah = self.area.get_allocated_height()
+        iw, ih = self.pixbuf.get_width(), self.pixbuf.get_height()
+        scale = min(aw / iw, ah / ih)
+        return scale, (aw - iw * scale) / 2, (ah - ih * scale) / 2
+
+    def to_image(self, wx, wy):
+        s, ox, oy = self.transform()
+        return (wx - ox) / s, (wy - oy) / s
+
+    def word_near(self, ix, iy):
+        """Nearest word to image point; returns (index, distance)."""
+        best, best_d = None, None
+        for idx, w in enumerate(self.words):
+            dx = max(w["x"] - ix, 0, ix - (w["x"] + w["w"]))
+            dy = max(w["y"] - iy, 0, iy - (w["y"] + w["h"]))
+            d = dy * 4 + dx  # weight vertical distance: favors words on the same line
+            if best_d is None or d < best_d:
+                best, best_d = idx, d
+        return best, best_d
+
+    # ---- events -------------------------------------------------------------
+    def on_press(self, _widget, ev):
+        if ev.button != 1 or not self.words:
+            return
+        ix, iy = self.to_image(ev.x, ev.y)
+        idx, dist = self.word_near(ix, iy)
+        if dist is not None and dist <= HIT_RADIUS:
+            self.anchor = self.cursor_idx = idx
+            self.dragging = True
+        else:
+            self.anchor = self.cursor_idx = None
+            self.set_status("Selection cleared")
+        self.area.queue_draw()
+
+    def on_motion(self, _widget, ev):
+        if not self.words:
+            return
+        ix, iy = self.to_image(ev.x, ev.y)
+        if self.dragging and self.anchor is not None:
+            idx, _ = self.word_near(ix, iy)
+            if idx != self.cursor_idx:
+                self.cursor_idx = idx
+                self.area.queue_draw()
+        else:
+            _, dist = self.word_near(ix, iy)
+            cursor = "text" if (dist is not None and dist <= HIT_RADIUS) else "default"
+            win = self.area.get_window()
+            if win:
+                win.set_cursor(Gdk.Cursor.new_from_name(win.get_display(), cursor))
+
+    def on_release(self, _widget, ev):
+        if ev.button != 1:
+            return
+        self.dragging = False
+        self.copy_selection()
+
+    def on_key(self, _widget, ev):
+        ctrl = ev.state & Gdk.ModifierType.CONTROL_MASK
+        key = Gdk.keyval_name(ev.keyval).lower()
+        if ctrl and key == "a" and self.words:
+            self.anchor, self.cursor_idx = 0, len(self.words) - 1
+            self.copy_selection()
+            self.area.queue_draw()
+        elif ctrl and key == "c":
+            self.copy_selection()
+        elif ctrl and key == "q" or key == "escape" and self.anchor is None:
+            Gtk.main_quit()
+        elif key == "escape":
+            self.anchor = self.cursor_idx = None
+            self.set_status("Selection cleared")
+            self.area.queue_draw()
+
+    def on_copy_all(self, _btn):
+        if self.words:
+            self.anchor, self.cursor_idx = 0, len(self.words) - 1
+            self.copy_selection()
+            self.area.queue_draw()
+
+    # ---- actions ------------------------------------------------------------
+    def copy_selection(self):
+        if self.anchor is None or self.cursor_idx is None:
+            return
+        text = selection_text(self.words, self.anchor, self.cursor_idx)
+        copy_to_clipboard(text)
+        n = abs(self.cursor_idx - self.anchor) + 1
+        preview = text.replace("\n", " ⏎ ")
+        if len(preview) > 60:
+            preview = preview[:60] + "…"
+        self.set_status(f"Copied {n} word{'s' if n > 1 else ''}:  {preview}")
+
+    def set_status(self, msg):
+        self.header.props.subtitle = msg
+
+    # ---- drawing ------------------------------------------------------------
+    def on_draw(self, _widget, cr):
+        cr.set_source_rgb(0.12, 0.12, 0.12)
+        cr.paint()
+        s, ox, oy = self.transform()
+        cr.save()
+        cr.translate(ox, oy)
+        cr.scale(s, s)
+        Gdk.cairo_set_source_pixbuf(cr, self.pixbuf, 0, 0)
+        cr.paint()
+        if self.anchor is not None and self.cursor_idx is not None:
+            i, j = sorted((self.anchor, self.cursor_idx))
+            cr.set_source_rgba(0.20, 0.50, 1.00, 0.35)
+            pad = 2
+            for w in self.words[i:j + 1]:
+                cr.rectangle(w["x"] - pad, w["y"] - pad,
+                             w["w"] + 2 * pad, w["h"] + 2 * pad)
+            cr.fill()
+        cr.restore()
+
+
+def pick_file():
+    dlg = Gtk.FileChooserDialog(
+        title="Open image", action=Gtk.FileChooserAction.OPEN,
+    )
+    dlg.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL,
+                    Gtk.STOCK_OPEN, Gtk.ResponseType.OK)
+    flt = Gtk.FileFilter()
+    flt.set_name("Images")
+    flt.add_mime_type("image/png")
+    flt.add_mime_type("image/jpeg")
+    flt.add_mime_type("image/webp")
+    flt.add_mime_type("image/bmp")
+    flt.add_mime_type("image/tiff")
+    dlg.add_filter(flt)
+    path = dlg.get_filename() if dlg.run() == Gtk.ResponseType.OK else None
+    dlg.destroy()
+    return path
+
+
+def main():
+    args = [a for a in sys.argv[1:] if a != "--dump"]
+    dump = "--dump" in sys.argv
+
+    path = args[0] if args else None
+    if path is None and not dump:
+        path = pick_file()
+    if path is None:
+        sys.exit(0)
+    if not os.path.isfile(path):
+        print(f"ocr-textview: no such file: {path}", file=sys.stderr)
+        sys.exit(1)
+
+    words = ocr_words(path)
+
+    if dump:  # headless test mode: print detected lines
+        line, prev = [], None
+        for w in words:
+            if prev is not None and w["line"] != prev:
+                print(" ".join(line))
+                line = []
+            line.append(w["text"])
+            prev = w["line"]
+        if line:
+            print(" ".join(line))
+        return
+
+    try:
+        pixbuf = GdkPixbuf.Pixbuf.new_from_file(path)
+    except GLib.Error as e:
+        print(f"ocr-textview: cannot open image: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    win = Viewer(path, words, pixbuf)
+    win.show_all()
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()

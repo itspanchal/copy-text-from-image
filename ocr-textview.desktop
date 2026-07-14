@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Copy Text from Image
+GenericName=Image Text Selector
+Comment=Select and copy text inside screenshots and images
+Exec=__BIN__ %f
+Icon=edit-copy
+Terminal=false
+MimeType=image/png;image/jpeg;image/webp;image/bmp;image/tiff;
+Categories=Graphics;Utility;
+Keywords=OCR;screenshot;text;copy;extract;
